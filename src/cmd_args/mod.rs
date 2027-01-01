@@ -164,7 +164,11 @@ impl FromStr for Resolution {
 
         let height = parts[1]
             .parse::<u32>()
-            .map_err(|_| format!("高さの指定が無効: {}", parts[0]))?;
+            .map_err(|_| format!("高さの指定が無効: {}", parts[1]))?;
+
+        if width == 0 || height == 0 {
+            return Err(format!("解像度の幅と高さは1以上で指定してください: {}", s));
+        }
 
         Ok(Self {width, height})
     }
@@ -264,7 +268,7 @@ pub struct Options {
     /// 使用例:
     ///   -r HD
     ///   -r 1280x720
-    #[arg(short = 'r', long = "resolution", default_value = "HD")]
+    #[arg(short = 'r', long = "resolution")]
     resolution: Option<Resolution>,
 
     /// 上書き許可
@@ -434,9 +438,7 @@ impl Options {
                 }
 
                 if self.resolution.is_none() {
-                    if let Some(resolution) = &config.output_resolution() {
-                        self.resolution = Some(resolution.clone());
-                    }
+                    self.resolution = config.output_resolution();
                 }
 
                 if self.output_path.is_none() {

@@ -108,7 +108,7 @@ pub struct LogoInfo {
 #[derive(Debug, Deserialize)]
 pub struct OutputInfo {
     /// 出力解像度(プリセット名またはWxH形式)
-    #[serde(deserialize_with = "from_str")]
+    #[serde(default, deserialize_with = "from_str")]
     resolution: Option<Resolution>,
 
     /// 出力先

@@ -1569,7 +1569,7 @@ dependencies = [
 
 [[package]]
 name = "watermarker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1579,6 +1579,7 @@ dependencies = [
  "imageproc",
  "kamadak-exif",
  "mozjpeg",
+ "same-file",
  "serde",
  "toml 0.9.8",
  "walkdir",

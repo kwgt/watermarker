@@ -9,13 +9,15 @@
 //!
 
 mod cmd_args;
+mod file_identity;
 
-use std::fs::File;
-use std::io::{BufWriter, BufReader};
-use std::path::Path;
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, BufWriter, ErrorKind};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use fast_image_resize::{
     FilterType, PixelType, Resizer, ResizeOptions, ResizeAlg
 };
@@ -28,6 +30,7 @@ use mozjpeg::{ColorSpace, Compress, Decompress};
 use walkdir::{DirEntry, WalkDir};
 
 use cmd_args::Options;
+use file_identity::FileIdentity;
 
 ///
 /// プログラムのエントリポイント
@@ -69,25 +72,84 @@ fn main() {
 /// `Err()`でラップして返す。
 ///
 fn run(opts: Arc<Options>) -> Result<()> {
-    for path in opts.inputs().iter() {
+    let mut inputs = Vec::new();
+    for path in opts.inputs() {
         if path.is_file() {
-            /*
-             * ファイルの場合はそのまま処理
-             */
-            proc_file(&opts, &path)?;
-
+            inputs.push(path);
         } else if path.is_dir() {
-            /*
-             * ディレクトリの場合は、再帰的にJPEGファイルを探査しそれぞれで
-             * 処理する
-             */
-            for entry in jpeg_files(path) {
-                proc_file(&opts, entry.path())?;
-            }
+            inputs.extend(jpeg_files(&path).map(DirEntry::into_path));
         }
     }
 
+    let input_files = inputs
+        .iter()
+        .map(|path| Ok((input_identity(path)?, path.as_path())))
+        .collect::<Result<HashMap<_, _>>>()?;
+    let outputs = plan_outputs(&opts, &inputs, &input_files)?;
+
+    for (input, output) in inputs.iter().zip(&outputs) {
+        proc_file(&opts, input, output, &input_files)?;
+    }
+
     Ok(())
+}
+
+fn input_identity(path: &Path) -> Result<FileIdentity> {
+    FileIdentity::from_path(path)
+        .with_context(|| format!("cannot identify input {}", path.display()))
+}
+
+fn protect_input(
+    output: &Path,
+    identity: &FileIdentity,
+    input_files: &HashMap<FileIdentity, &Path>,
+) -> Result<()> {
+    if let Some(input) = input_files.get(identity) {
+        return Err(anyhow!(
+            "output {} refers to input {}; refusing to overwrite it",
+            output.display(),
+            input.display()
+        ));
+    }
+    Ok(())
+}
+
+fn plan_outputs(
+    opts: &Options,
+    inputs: &[PathBuf],
+    input_files: &HashMap<FileIdentity, &Path>,
+) -> Result<Vec<PathBuf>> {
+    let output_dir = opts.output_path();
+    let mut outputs = Vec::with_capacity(inputs.len());
+    let mut first_input = HashMap::new();
+
+    for input in inputs {
+        let name = input.file_name()
+            .ok_or_else(|| anyhow!("input has no file name: {}", input.display()))?;
+        let output = output_dir.join(name);
+
+        if !opts.is_force() {
+            let earlier: &PathBuf = first_input.entry(output.clone()).or_insert(input);
+            if earlier != input && earlier.canonicalize()? != input.canonicalize()? {
+                return Err(anyhow!(
+                    "output collision at {} for inputs {} and {}",
+                    output.display(),
+                    earlier.display(),
+                    input.display()
+                ));
+            }
+        }
+
+        match FileIdentity::from_path(&output) {
+            Ok(identity) => protect_input(&output, &identity, input_files)?,
+            Err(err) if err.kind() == ErrorKind::NotFound => (),
+            Err(err) => return Err(err)
+                .with_context(|| format!("cannot identify output {}", output.display())),
+        }
+
+        outputs.push(output);
+    }
+    Ok(outputs)
 }
 
 ///
@@ -140,23 +202,14 @@ where
 /// オプション情報で強制書き込みが指定されていない場合かつ、出力ファイルが既に
 /// 存在する場合は処理をスキップした上で`Ok(())`を返すので注意すること。
 ///
-fn proc_file<P>(opts: &Arc<Options>, input_path: P) -> Result<()>
-where 
-    P: AsRef<Path>
-{
-    let input_path = input_path.as_ref();
-    let output_path = opts.output_path()
-        .join(input_path.file_name().unwrap());
-
-    /*
-     * 出力ファイルが既に存在する場合はスキップ
-     */
-    if output_path.exists() && !opts.is_force() {
-        eprintln!(
-            "{} => {} skip (already exist)",
-            input_path.display(),
-            output_path.display()
-        );
+fn proc_file(
+    opts: &Options,
+    input_path: &Path,
+    output_path: &Path,
+    input_files: &HashMap<FileIdentity, &Path>,
+) -> Result<()> {
+    if !opts.is_force() && output_path.exists() {
+        skip_existing(input_path, output_path);
         return Ok(());
     }
 
@@ -193,11 +246,35 @@ where
     /*
      * ファイルの書き込み
      */
-    encode_jpeg(&output_path, bg)?;
+    let file = if opts.is_force() {
+        // Check the opened file before truncation in case the path now points elsewhere.
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(output_path)?;
+        protect_input(output_path, &FileIdentity::from_file(&file)?, input_files)?;
+        file.set_len(0)?;
+        file
+    } else {
+        match File::create_new(output_path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                skip_existing(input_path, output_path);
+                return Ok(());
+            }
+            Err(err) => return Err(err.into()),
+        }
+    };
+    encode_jpeg(file, bg)?;
 
     println!("{} => {}", input_path.display(), output_path.display());
 
     Ok(())
+}
+
+fn skip_existing(input: &Path, output: &Path) {
+    eprintln!("{} => {} skip (already exist)", input.display(), output.display());
 }
 
 ///
@@ -255,7 +332,11 @@ where
     P: AsRef<Path>
 {
     let mut buf = BufReader::new(File::open(path)?);
-    let exif = exif::Reader::new().read_from_container(&mut buf)?;
+    let exif = match exif::Reader::new().read_from_container(&mut buf) {
+        Ok(exif) => exif,
+        Err(exif::Error::NotFound(_)) => return Ok(1),
+        Err(err) => return Err(err.into()),
+    };
 
     Ok(exif
         .get_field(exif::Tag::Orientation, exif::In::PRIMARY)
@@ -267,22 +348,21 @@ where
 /// JPEGファイルへのエンコード(ファイルへの出力)
 ///
 /// # 引数
-/// * `path` - エンコード結果の書き込み対象ファイルへのパス
+/// * `file` - エンコード結果の書き込み対象ファイル
 /// * `image` - エンコード対象のイメージデータ
 ///
 /// # 戻り値
 /// 処理に成功した場合は`Ok(())`を返す。失敗した場合はエラー情報を `Err()`でラ
 /// ップして返す。
 ///
-fn encode_jpeg<P>(path: P, image: RgbaImage) -> Result<()>
-where 
-    P: AsRef<Path>
-{
-    let writer = BufWriter::new(File::create(path)?);
+fn encode_jpeg(file: File, image: RgbaImage) -> Result<()> {
+    let writer = BufWriter::new(file);
 
     let mut comp = Compress::new(ColorSpace::JCS_EXT_RGBA);
     comp.set_size(image.width() as usize, image.height() as usize);
     comp.set_quality(90 as f32);
+    // Baseline encoding keeps highly compressible images readable by FFmpeg 7.1.
+    comp.set_optimize_scans(false);
     comp.set_optimize_coding(true);
 
     let mut comp = comp.start_compress(writer)?;
